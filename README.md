@@ -25,11 +25,12 @@ nvidia-smi -L
 
 # Revise os termos:
 # https://huggingface.co/black-forest-labs/flux-3-image-klein/blob/main/LICENSE.md
-# Aceite no HF. A primeira execução cria o .env e para se faltar o token:
-# preencha HF_TOKEN= no .env (ou exporte no shell) e execute de novo.
+# Aceite no HF e preencha o .env ANTES do setup: HF_TOKEN, GPU_ID e, se quiser,
+# API_KEY (vazio gera uma) e MODELS_DIR (pesos em outro disco, ex.: /data/flux3-klein).
+cp .env.example .env
 ACCEPT_MODEL_LICENSE=yes bash scripts/setup.sh
 
-# Edite .env: GPU_ID, VRAM_MODE etc.
+# Só depois do setup:
 docker compose config --quiet
 docker compose up -d --build
 docker compose ps
@@ -39,10 +40,14 @@ docker compose logs -f inference
 Para trocar de placa, defina `GPU_ID=1` (ou o UUID) no .env e rode `docker compose up -d`.
 Um valor inexistente impede o container de subir, com o erro `unknown device`.
 
-O script gera uma chave aleatória em secrets/api_key (0600) e configura UID/GID
+Para mudar os pesos de lugar depois, mova os arquivos, ajuste `MODELS_DIR` e rode
+`docker compose up -d`. A pasta pode ser compartilhada com outros modelos; o container só a lê.
+
+O script grava a chave da API em secrets/api_key (0600): a de `API_KEY` no .env ou, se
+vazia, uma aleatória. Veja com `cat secrets/api_key`. Também configura UID/GID
 de quem executa o setup. Não execute setup com sudo. O token HF não entra em
 nenhum container; depois do download pode ser removido do .env. O download usa o SHA-256 informado pelo Hugging Face
-no HEAD e grava models/SHA256SUMS; arquivos já existentes não são baixados
+no HEAD e grava SHA256SUMS na pasta dos pesos; arquivos já existentes não são baixados
 novamente (se fornecidos manualmente, confira sua origem/hash). Se o servidor
 HF não informar o hash, o script falha em vez de aceitar bytes sem validação.
 As revisões DIT_REV, TE_REV, VAE_REV podem ser definidas no shell antes do
@@ -221,9 +226,8 @@ docker compose restart inference
 docker compose down
 ```
 
-Para rotacionar a chave, substitua secrets/api_key atomicamente, preservando
-0600 e recrie os dois containers (a chave é lida na inicialização e bind mount
-de arquivo exige recriação ao trocar inode).
+Para trocar a chave, mude `API_KEY` no .env, rode o setup de novo (os pesos não são
+baixados outra vez) e `docker compose restart`: a chave é lida na inicialização.
 
 ## 7. Fontes e estado da validação
 

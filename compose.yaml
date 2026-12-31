@@ -23,8 +23,16 @@ services:
       LD_LIBRARY_PATH: /opt/sd/lib:/opt/sd/bin:/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/lib/wsl/lib
     entrypoint: ["/bin/bash", "/app/start.sh"]
     volumes:
-      - ./models:/models:ro
-      - ./secrets/api_key:/run/secrets/api_key:ro
+      - type: bind
+        source: ${MODELS_DIR:-./models}
+        target: /models
+        read_only: true
+        bind: {create_host_path: false} # missing: run scripts/setup.sh
+      - type: bind
+        source: ./secrets/api_key
+        target: /run/secrets/api_key
+        read_only: true
+        bind: {create_host_path: false} # missing: run scripts/setup.sh
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=512m,mode=1777
     read_only: true
@@ -70,7 +78,11 @@ services:
       JOB_TIMEOUT: "${JOB_TIMEOUT:-300}"
       GOMEMLIMIT: 600MiB
     volumes:
-      - ./secrets/api_key:/run/secrets/api_key:ro
+      - type: bind
+        source: ./secrets/api_key
+        target: /run/secrets/api_key
+        read_only: true
+        bind: {create_host_path: false} # missing: run scripts/setup.sh
     ports:
       - "${BIND_HOST:-127.0.0.1}:${PORT:-8368}:8080"
     depends_on:

@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 for f in /models/flux3-image-klein-Q8_0.gguf /models/Qwen3VL-4B-Instruct-Q8_0.gguf /models/ae.safetensors /run/secrets/api_key; do
-  [[ -s "$f" && -r "$f" ]] || { echo "Missing/unreadable: $f" >&2; exit 1; }
+  [[ -s "$f" && -r "$f" ]] || { echo "Missing/unreadable: $f - run scripts/setup.sh on the host, as the user in APP_UID" >&2; exit 1; }
 done
 [[ $(wc -c </run/secrets/api_key) -ge 33 ]] || { echo "Invalid API key file" >&2; exit 1; }
 mkdir -p /tmp/dgl /tmp/output /tmp/cuda-cache

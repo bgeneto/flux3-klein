@@ -6,7 +6,7 @@ key=$(cat secrets/api_key)
 auth=(-H "Authorization: Bearer $key")
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-curl -fsS "$base/healthz"
+curl -fsS --retry 30 --retry-delay 1 --retry-all-errors "$base/healthz" 2>/dev/null # may have just started
 [[ $(curl -s -o /dev/null -w '%{http_code}' "$base/v1/models") == 401 ]]
 curl -fsS "${auth[@]}" "$base/v1/models" | jq -e '.data[] | select(.id=="flux3-klein")'
 [[ $(curl -s -o /dev/null -w '%{http_code}' "${auth[@]}" "$base/sdcpp/v1/model-files") == 404 ]]
