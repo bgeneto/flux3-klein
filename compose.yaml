@@ -1,5 +1,35 @@
 name: flux3-klein
 services:
+  # Runs once per "up", before the rest: downloads the weights the first time.
+  init:
+    image: curlimages/curl:8.24.0@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c
+    user: "0:0"
+    entrypoint: [/bin/sh, /init.sh]
+    environment:
+      HF_TOKEN: "${HF_TOKEN:-}"
+      API_KEY: &key "${API_KEY:?is empty in .env. Generate one with: openssl rand -hex 32}"
+      APP_UID: "${APP_UID:-1000}"
+      DIT_REV: "${DIT_REV:-main}"
+      TE_REV: "${TE_REV:-main}"
+      VAE_REV: "${VAE_REV:-main}"
+    volumes:
+      - ./scripts/init.sh:/init.sh:ro
+      - ${MODELS_DIR:-./models}:/models
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=1m,mode=1777
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: [no-new-privileges:true]
+    init: true
+    restart: "no"
+    networks: [frontend]
+    logging: &logs
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
   inference:
     platform: linux/amd64
     build:
@@ -14,6 +44,7 @@ services:
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
       NVIDIA_VISIBLE_DEVICES: "${GPU_ID:-0}"
       GPU_ID: "${GPU_ID:-0}"
+      API_KEY: *key
       HOME: /tmp
       CUDA_CACHE_PATH: /tmp/cuda-cache
       VRAM_MODE: "${VRAM_MODE:-gpu}"
@@ -22,17 +53,11 @@ services:
       IDLE_UNLOAD_SECONDS: "${IDLE_UNLOAD_SECONDS:-300}"
       LD_LIBRARY_PATH: /opt/sd/lib:/opt/sd/bin:/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/lib/wsl/lib
     entrypoint: ["/bin/bash", "/app/start.sh"]
+    depends_on:
+      init:
+        condition: service_completed_successfully
     volumes:
-      - type: bind
-        source: ${MODELS_DIR:-./models}
-        target: /models
-        read_only: true
-        bind: {create_host_path: false} # missing: run scripts/setup.sh
-      - type: bind
-        source: ./secrets/api_key
-        target: /run/secrets/api_key
-        read_only: true
-        bind: {create_host_path: false} # missing: run scripts/setup.sh
+      - ${MODELS_DIR:-./models}:/models:ro
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=512m,mode=1777
     read_only: true
@@ -59,11 +84,7 @@ services:
       timeout: 8s
       retries: 3
     networks: [backend]
-    logging: &logs
-      driver: json-file
-      options:
-        max-size: 10m
-        max-file: "3"
+    logging: *logs
 
   api:
     build:
@@ -71,18 +92,13 @@ services:
     image: flux3-klein-api:1
     user: "${APP_UID:-1000}:${APP_GID:-1000}"
     environment:
+      API_KEY: *key
       UPSTREAM: http://inference:8368
       MAX_PIXELS: "${MAX_PIXELS:-1572864}"
       MAX_REFS: "${MAX_REFS:-2}"
       DEFAULT_SIZE: "${DEFAULT_SIZE:-1024x1024}"
       JOB_TIMEOUT: "${JOB_TIMEOUT:-300}"
       GOMEMLIMIT: 600MiB
-    volumes:
-      - type: bind
-        source: ./secrets/api_key
-        target: /run/secrets/api_key
-        read_only: true
-        bind: {create_host_path: false} # missing: run scripts/setup.sh
     ports:
       - "${BIND_HOST:-127.0.0.1}:${PORT:-8368}:8080"
     depends_on:

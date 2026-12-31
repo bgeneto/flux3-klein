@@ -11,7 +11,7 @@ imagens Docker. O gateway é Go estático em scratch, sem dependências em runti
   compatível com CUDA 12.6.3 (ou WSL2 com Docker GPU funcional).
 - GPU NVIDIA com 12 GB livres (pico medido: 9,3 GB na geração e 10,4 GB na edição
   a 1024x1024). O serviço usa ~5 GB de RAM; o limite padrão do container é 16 GB.
-- curl, openssl, jq (para smoke test), sha256sum e Bash no host.
+- Só para o smoke test: curl, jq e Bash no host.
 - Espaço para aproximadamente 11 GB de pesos + imagens Docker.
 - Conta HF e token de leitura: o VAE (`ae.safetensors`) está em repositório restrito.
   Aceite a licença do modelo na página HF antes de baixar. A exceção comercial para outputs
@@ -19,40 +19,35 @@ imagens Docker. O gateway é Go estático em scratch, sem dependências em runti
 
 ## 2. Instalação
 
+Aceite os termos em https://huggingface.co/black-forest-labs/flux-3-image-klein e crie um
+token de leitura no Hugging Face. Depois:
+
 ```bash
-# Liste as GPUs: o índice ou o UUID vai em GPU_ID, no .env (padrão 0)
-nvidia-smi -L
-
-# Revise os termos:
-# https://huggingface.co/black-forest-labs/flux-3-image-klein/blob/main/LICENSE.md
-# Aceite no HF e preencha o .env ANTES do setup: HF_TOKEN, GPU_ID e, se quiser,
-# API_KEY (vazio gera uma) e MODELS_DIR (pesos em outro disco, ex.: /data/flux3-klein).
-cp .env.example .env
-ACCEPT_MODEL_LICENSE=yes bash scripts/setup.sh
-
-# Só depois do setup:
-docker compose config --quiet
+cp .env.example .env      # preencha HF_TOKEN e API_KEY (e, se quiser, MODELS_DIR e GPU_ID)
 docker compose up -d --build
-docker compose ps
-docker compose logs -f inference
 ```
 
-Para trocar de placa, defina `GPU_ID=1` (ou o UUID) no .env e rode `docker compose up -d`.
-Um valor inexistente impede o container de subir, com o erro `unknown device`.
+A primeira subida baixa os pesos (~11 GB), e o `up` só termina quando tudo está no ar.
+Acompanhe em outro terminal:
 
-Para mudar os pesos de lugar depois, mova os arquivos, ajuste `MODELS_DIR` e rode
-`docker compose up -d`. A pasta pode ser compartilhada com outros modelos; o container só a lê.
+```bash
+docker compose logs -f init
+```
 
-O script grava a chave da API em secrets/api_key (0600): a de `API_KEY` no .env ou, se
-vazia, uma aleatória. Veja com `cat secrets/api_key`. Também configura UID/GID
-de quem executa o setup. Não execute setup com sudo. O token HF não entra em
-nenhum container; depois do download pode ser removido do .env. O download usa o SHA-256 informado pelo Hugging Face
-no HEAD e grava SHA256SUMS na pasta dos pesos; arquivos já existentes não são baixados
-novamente (se fornecidos manualmente, confira sua origem/hash). Se o servidor
-HF não informar o hash, o script falha em vez de aceitar bytes sem validação.
-As revisões DIT_REV, TE_REV, VAE_REV podem ser definidas no shell antes do
-setup; padrão main. Para reproduzir exatamente use hashes de commit HF;
-o manifesto registra os hashes efetivamente baixados.
+O serviço `init` roda antes dos outros a cada `up`: valida a `API_KEY` e baixa só os
+pesos que faltam. Se o download for interrompido, o próximo `up` continua de
+onde parou. Cada arquivo é conferido pelo SHA-256 informado pelo Hugging Face. Se o `init`
+falhar, `docker compose logs init` diz o que corrigir.
+
+- **Chave da API**: `API_KEY` no .env, obrigatória. Gere com `openssl rand -hex 32`. Para trocar,
+  edite e rode `docker compose up -d`.
+- **Pasta dos pesos**: `MODELS_DIR`. Para mudar depois, mova os arquivos, ajuste e rode `up`.
+  Pode ser compartilhada com outros modelos. Arquivos já existentes não são baixados nem
+  conferidos de novo.
+- **GPU**: `GPU_ID=1` ou o UUID de `nvidia-smi -L`. Um valor inexistente impede a subida, com
+  o erro `unknown device`.
+- **Token do HF**: só o `init` recebe. Depois do download pode ser apagado do .env.
+- `DIT_REV`, `TE_REV` e `VAE_REV` fixam commits do Hugging Face (padrão `main`).
 
 ## 3. Uso
 
@@ -65,7 +60,7 @@ a mesma GPU.
 
 ```bash
 export BASE=http://127.0.0.1:8368
-export API_KEY=$(cat secrets/api_key)
+export API_KEY=$(sed -n 's/^API_KEY=//p' .env)
 curl -fsS "$BASE/healthz"
 curl -fsS "$BASE/v1/models" -H "Authorization: Bearer $API_KEY"
 
@@ -89,7 +84,7 @@ Funciona com os SDKs oficiais (testado com Python e Node), bastando trocar a URL
 
 ```python
 from openai import OpenAI
-client = OpenAI(base_url="http://127.0.0.1:8368/v1", api_key=open("secrets/api_key").read().strip())
+client = OpenAI(base_url="http://127.0.0.1:8368/v1", api_key="valor de API_KEY no .env")
 
 img = client.images.generate(model="flux3-klein", prompt="A red fox reading a newspaper", size="1536x1024")
 edit = client.images.edit(model="flux3-klein", image=open("foto.jpg", "rb"), prompt="Make it snow")
@@ -225,9 +220,6 @@ docker compose logs --tail=100 api
 docker compose restart inference
 docker compose down
 ```
-
-Para trocar a chave, mude `API_KEY` no .env, rode o setup de novo (os pesos não são
-baixados outra vez) e `docker compose restart`: a chave é lida na inicialização.
 
 ## 7. Fontes e estado da validação
 

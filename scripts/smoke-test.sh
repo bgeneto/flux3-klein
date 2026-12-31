@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 base="${1:-http://127.0.0.1:8368}"
-key=$(cat secrets/api_key)
+key=${API_KEY:-$(sed -n 's/^API_KEY=//p' .env | tr -d "\"'\r ")}
 auth=(-H "Authorization: Bearer $key")
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT

@@ -22,8 +22,6 @@ import (
 	"time"
 )
 
-const keyPath = "/run/secrets/api_key"
-
 // sd-server answers 403 to any Host other than an IP, localhost or its listen address.
 const upstreamHost = "localhost"
 
@@ -342,13 +340,9 @@ func main() {
 		}
 		return
 	}
-	b, err := os.ReadFile(keyPath)
-	if err != nil {
-		log.Fatal("cannot read API key")
-	}
-	key := strings.TrimSpace(string(b))
+	key := os.Getenv("API_KEY")
 	if len(key) < 32 || strings.ContainsAny(key, "\r\n \t") {
-		log.Fatal("invalid API key")
+		log.Fatal("invalid API_KEY: at least 32 characters, no spaces")
 	}
 	upstream := os.Getenv("UPSTREAM")
 	if upstream == "" {

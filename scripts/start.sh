@@ -1,9 +1,10 @@
 #!/bin/bash
 set -euo pipefail
-for f in /models/flux3-image-klein-Q8_0.gguf /models/Qwen3VL-4B-Instruct-Q8_0.gguf /models/ae.safetensors /run/secrets/api_key; do
-  [[ -s "$f" && -r "$f" ]] || { echo "Missing/unreadable: $f - run scripts/setup.sh on the host, as the user in APP_UID" >&2; exit 1; }
+for f in /models/flux3-image-klein-Q8_0.gguf /models/Qwen3VL-4B-Instruct-Q8_0.gguf /models/ae.safetensors; do
+  [[ -s "$f" && -r "$f" ]] || { echo "Missing/unreadable: $f - see: docker compose logs init" >&2; exit 1; }
 done
-[[ $(wc -c </run/secrets/api_key) -ge 33 ]] || { echo "Invalid API key file" >&2; exit 1; }
+[[ ${#API_KEY} -ge 32 ]] || { echo "API_KEY missing or too short" >&2; exit 1; }
+(umask 077; printf '%s\n' "$API_KEY" > /tmp/api_key) # sd-server only takes it from a file or argv
 mkdir -p /tmp/dgl /tmp/output /tmp/cuda-cache
 server=/opt/sd/bin/sd-server
 if [[ ! -x "$server" ]]; then
@@ -27,7 +28,7 @@ args=(--listen-ip 0.0.0.0 --listen-port 8368
   --steps 16 --cfg-scale 1.0 --sampling-method euler
   --attn-type flash --linear-type dit=i8 --disable-image-metadata
   --model-dir /models --dgl-dir /tmp/dgl --output-dir /tmp/output
-  --api-key-file /run/secrets/api_key --no-media-view
+  --api-key-file /tmp/api_key --no-media-view
   --max-pending-jobs 1 --completed-ttl-seconds 60 --max-generation-pixels "${MAX_PIXELS:-1572864}"
   --weight-residency-ttl "$ttl" --autodl off --eager-load)
 # Whole-image VAE decode: tiling shifts colours between tiles. It fits in 12 GB because
