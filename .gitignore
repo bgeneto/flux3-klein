@@ -1,0 +1,8 @@
+.env
+models/
+secrets/
+*.png
+*.part
+test-results/
+__pycache__/
+*.jpg

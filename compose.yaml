@@ -1,0 +1,100 @@
+name: flux3-klein
+services:
+  inference:
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: ${RUNTIME_TARGET:-slim}
+      args:
+        SD_IMAGE: ${SD_IMAGE:-ghcr.io/leejet/stable-diffusion.cpp:master-cuda@sha256:1432656a02f631bee5b497606f72bf44ffc60dbd53567ccc51277e43603b504f}
+    image: flux3-klein:${RUNTIME_TARGET:-slim}
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    environment:
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      NVIDIA_VISIBLE_DEVICES: "${GPU_ID:-0}"
+      HOME: /tmp
+      CUDA_CACHE_PATH: /tmp/cuda-cache
+      VRAM_MODE: "${VRAM_MODE:-gpu}"
+      STEP_CACHE: "${STEP_CACHE:-balanced}"
+      MAX_PIXELS: "${MAX_PIXELS:-1572864}"
+      IDLE_UNLOAD_SECONDS: "${IDLE_UNLOAD_SECONDS:-300}"
+      LD_LIBRARY_PATH: /opt/sd/lib:/opt/sd/bin:/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/lib/wsl/lib
+    entrypoint: ["/bin/bash", "/app/start.sh"]
+    volumes:
+      - ./models:/models:ro
+      - ./secrets/api_key:/run/secrets/api_key:ro
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=512m,mode=1777
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 45s
+    mem_limit: ${SD_MEMORY:-16g}
+    cpus: ${SD_CPUS:-6}
+    pids_limit: 256
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${GPU_ID:-0}"]
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "/bin/bash", "/app/health.sh"]
+      start_period: 180s
+      start_interval: 2s
+      interval: 30s
+      timeout: 8s
+      retries: 3
+    networks: [backend]
+    logging: &logs
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  api:
+    build:
+      context: gateway
+    image: flux3-klein-api:1
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    environment:
+      UPSTREAM: http://inference:8368
+      MAX_PIXELS: "${MAX_PIXELS:-1572864}"
+      MAX_REFS: "${MAX_REFS:-2}"
+      DEFAULT_SIZE: "${DEFAULT_SIZE:-1024x1024}"
+      JOB_TIMEOUT: "${JOB_TIMEOUT:-300}"
+    volumes:
+      - ./secrets/api_key:/run/secrets/api_key:ro
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${PORT:-8368}:8080"
+    depends_on:
+      inference:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    mem_limit: 512m
+    stop_grace_period: 45s
+    cpus: 1
+    pids_limit: 64
+    healthcheck:
+      test: [CMD, /gateway, health]
+      start_period: 30s
+      start_interval: 1s
+      interval: 30s
+      timeout: 8s
+      retries: 3
+    networks: [backend, frontend]
+    logging: *logs
+
+networks:
+  backend:
+    internal: true
+  frontend: {}
