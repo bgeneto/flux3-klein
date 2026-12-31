@@ -3,7 +3,7 @@
 Deployment local, uma GPU NVIDIA, API de geração/edição no formato OpenAI. A
 inferência utiliza sd-server (stable-diffusion.cpp, C++ nativo), sem Python,
 PyTorch, Conda, Node.js ou toolchain no runtime. Os pesos não fazem parte das
-imagens Docker. O gateway é Go estático em scratch, sem dependências externas.
+imagens Docker. O gateway é Go estático em scratch, sem dependências em runtime.
 
 ## 1. Requisitos
 
@@ -20,7 +20,7 @@ imagens Docker. O gateway é Go estático em scratch, sem dependências externas
 ## 2. Instalação
 
 ```bash
-# Veja as GPUs (opcional: use UUID na variável GPU_ID)
+# Liste as GPUs: o índice ou o UUID vai em GPU_ID, no .env (padrão 0)
 nvidia-smi -L
 
 # Revise os termos:
@@ -35,6 +35,9 @@ docker compose up -d --build
 docker compose ps
 docker compose logs -f inference
 ```
+
+Para trocar de placa, defina `GPU_ID=1` (ou o UUID) no .env e rode `docker compose up -d`.
+Um valor inexistente impede o container de subir, com o erro `unknown device`.
 
 O script gera uma chave aleatória em secrets/api_key (0600) e configura UID/GID
 de quem executa o setup. Não execute setup com sudo. O token HF não entra em
@@ -63,34 +66,61 @@ curl -fsS "$BASE/v1/models" -H "Authorization: Bearer $API_KEY"
 
 curl -fsS "$BASE/v1/images/generations" \
   -H "Authorization: Bearer $API_KEY" -H 'Content-Type: application/json' \
-  -d '{"model":"sd-cpp-local","prompt":"Editorial photograph of a cobalt ceramic cup on a light oak desk, soft natural window light, precise shadows, natural textures, minimal composition","size":"1024x1024","n":1}' \
+  -d '{"model":"flux3-klein","prompt":"Editorial photograph of a cobalt ceramic cup on a light oak desk, soft natural window light, precise shadows, natural textures, minimal composition","size":"1024x1024","n":1}' \
   | jq -er '.data[0].b64_json' | base64 -d > generated.png
 
 curl -fsS "$BASE/v1/images/edits" \
   -H "Authorization: Bearer $API_KEY" \
+  -F 'model=flux3-klein' \
   -F 'image=@generated.png' \
   -F 'prompt=Change only the cup color to orange, preserving all other elements.' \
   -F 'size=1024x1024' \
   | jq -er '.data[0].b64_json' | base64 -d > edited.png
 ```
 
-Respostas em base64. Modelo anunciado: sd-cpp-local; o gateway também aceita o alias
-flux3-klein. Testado com o SDK Python oficial da OpenAI. Particularidades:
+### Compatibilidade com a API de imagens da OpenAI
 
-- `size`: múltiplos de 16, mínimo 256 por lado, até `MAX_PIXELS`. Sem `size`, a geração
-  usa `DEFAULT_SIZE` (1024x1024) e a edição acompanha a primeira imagem enviada.
-- Edição: PNG ou JPEG de até 12 MiB e 16 MP, em `image` ou `image[]`, até `MAX_REFS`
-  (padrão 2). Fotos comuns são endireitadas (EXIF) e redimensionadas automaticamente.
-- `seed` (inteiro, extensão): mesma seed e mesmos parâmetros geram a mesma imagem.
-- `quality`, `style`, `user`, `background` e `moderation` são aceitos e ignorados.
-  Não há mask, URL remota nem streaming, e `n` deve ser 1.
-- Uma inferência por vez: concorrentes recebem 429 com `Retry-After`. O sd-server não
-  cancela jobs, então após desconexão ou `JOB_TIMEOUT` (504) a vaga só é liberada quando
-  a GPU termina.
-- Cada resposta traz `X-Request-Id`, também no log. Prompts e chaves não são registrados.
+Funciona com os SDKs oficiais (testado com Python e Node), bastando trocar a URL e a chave:
 
-Teste integrado: `bash scripts/smoke-test.sh` gera e edita imagens 512x512 e testa
-auth e bloqueio administrativo. O endpoint /healthz verifica a resposta HTTP
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://127.0.0.1:8368/v1", api_key=open("secrets/api_key").read().strip())
+
+img = client.images.generate(model="flux3-klein", prompt="A red fox reading a newspaper", size="1536x1024")
+edit = client.images.edit(model="flux3-klein", image=open("foto.jpg", "rb"), prompt="Make it snow")
+
+for ev in client.images.generate(model="flux3-klein", prompt="A castle", stream=True, partial_images=2):
+    print(ev.type)  # image_generation.partial_image, ..., image_generation.completed
+```
+
+| Recurso | Comportamento |
+| --- | --- |
+| `GET /v1/models`, `/v1/models/{id}` | Modelo `flux3-klein` (`sd-cpp-local` segue aceito) |
+| `POST /v1/images/generations` | JSON |
+| `POST /v1/images/edits` | multipart ou JSON (`images[].image_url` só com data URL) |
+| `n` | 1 a 10, em sequência na GPU: o tempo cresce com `n`, o pico de VRAM não |
+| `size` | `auto` ou LARGURAxALTURA: múltiplos de 16, mínimo 256 por lado, até `MAX_PIXELS`. Sem `size`, a geração usa `DEFAULT_SIZE` e a edição acompanha a primeira imagem |
+| `quality` | `low` pula mais passos, `medium`/`auto` segue `STEP_CACHE`, `high` calcula todos |
+| `output_format`, `output_compression` | `png`, `jpeg`, `webp`; compressão 0 a 100 em JPEG e WebP |
+| `stream`, `partial_images` | SSE com até 3 prévias; cada prévia soma ~0,7 s |
+| `mask` | PNG/WebP com alfa, do tamanho da primeira imagem; o transparente é editado |
+| `image` | PNG, JPEG ou WebP de até 12 MiB e 16 MP (24 MiB por request), até `MAX_REFS`. Fotos são endireitadas (EXIF) e redimensionadas |
+| `usage` | Tokens de imagem = pixels/256; tokens de texto são estimativa |
+| Erros | Formato OpenAI (`message`, `type`, `param`, `code`); 429 com `Retry-After` |
+| `seed` | Extensão (`extra_body={"seed": 1}`): mesma seed e parâmetros, mesma imagem |
+
+Diferenças que o modelo ou a segurança impõem, sempre com erro 400 claro: sem
+`background=transparent`, sem `response_format=url` (a resposta é sempre base64), sem URL
+remota ou `file_id` como entrada, sem SVG, animação ou edição encadeada por
+`previous_request_id`. `style`, `user`, `safety_identifier`, `moderation` e
+`input_fidelity` são aceitos e ignorados: **não há moderação de conteúdo**.
+
+Uma inferência por vez: concorrentes recebem 429, que os SDKs repetem sozinhos. Se o
+cliente desconecta ou estoura `JOB_TIMEOUT` (504), o job é cancelado e a GPU, liberada.
+Cada resposta traz `X-Request-Id`, também no log. Prompts e chaves não são registrados.
+
+Teste integrado: `bash scripts/smoke-test.sh` gera, edita e faz streaming em 512x512 e
+testa auth e bloqueio administrativo. O endpoint /healthz verifica a resposta HTTP
 do /v1/models; não é benchmark de GPU. A opção eager-load carrega componentes
 antes de abrir o listener.
 
@@ -105,6 +135,7 @@ images.example.com {
         transport http {
             response_header_timeout 360s
         }
+        flush_interval -1
     }
 }
 ```
@@ -143,8 +174,8 @@ para 0,4 GB de VRAM. A recarga soma ~2,5 s (~5 s com os arquivos fora do cache d
 disco). O healthcheck não reinicia o contador.
 
 `MAX_PIXELS=1572864` permite até 1536x1024, com pico de 10,8 GB inclusive na edição com
-duas referências (geração 10 s, edição 19 s, duas referências 32 s). Acima disso passa de
-12 GB: 2048x1024 usa 12,3 GB e 2048x2048, 18,5 GB. O padrão recomendado é 1024x1024.
+duas referências (geração 10 s, edição 19 s, duas referências 32 s). Com máscara, duas
+referências e prévias juntas o pico chega a 11,3 GB. Acima desse tamanho passa de 12 GB: 2048x1024 usa 12,3 GB e 2048x2048, 18,5 GB. O padrão recomendado é 1024x1024.
 Não há limite rígido de VRAM: outros processos na mesma GPU competem por memória e
 tempo. Se faltar VRAM (ou em placas de 8 GB), use `VRAM_MODE=auto`, que move pesos para
 a RAM e volta a usar VAE tiling, com as ressalvas acima; esse modo não foi medido em 8 GB.
@@ -205,5 +236,7 @@ de arquivo exige recriação ao trocar inode).
 - https://huggingface.co/black-forest-labs/flux-3-image-klein
 
 Validado em 31/12/2026 com RTX 3090 (WSL2, Docker 26.1): build, geração e edição reais,
-carga contínua, desconexão, queda do servidor, falta de VRAM e liberação por ociosidade.
+carga contínua, desconexão, queda do servidor, falta de VRAM e liberação por ociosidade;
+API exercitada com os SDKs oficiais da OpenAI (Python 2.32 e Node). A seleção por `GPU_ID`
+foi testada com uma placa física e uma segunda simulada.
 Não testado em GPU de 12 GB física, em Linux nativo nem atrás de Caddy/TLS.

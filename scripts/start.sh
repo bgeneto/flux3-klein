@@ -10,6 +10,11 @@ if [[ ! -x "$server" ]]; then
   server=/sd-server
   export LD_LIBRARY_PATH="/sd.cpp/bin:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
 fi
+# Docker normally exposes only GPU_ID, which is then CUDA0. WSL2 exposes every GPU
+# regardless, so pick it here, numbered as nvidia-smi does.
+if [[ $(nvidia-smi -L 2>/dev/null | grep -c '^GPU ') -gt 1 ]]; then
+  export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="${GPU_ID:-0}"
+fi
 # Idle seconds before weights leave VRAM and RAM; the next request reloads them. 0 = never,
 # which sd-server spells -1 (its own 0 means "unload after every image").
 idle="${IDLE_UNLOAD_SECONDS:-300}"

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"image/png"
 	"io"
 	"log"
+	"maps"
 	"math"
 	"math/rand"
 	"mime/multipart"
@@ -38,24 +40,52 @@ func TestMain(m *testing.M) {
 
 // ---------- helpers ----------
 
-// sdServer is a fake upstream. It records requests and, when hold is set, keeps
-// each job running until released, ignoring disconnects like the real one.
+// sdServer is a fake upstream speaking sd-server's async job API. While hold is
+// open, jobs stay "generating"; a cancel ends them unless stubborn is set.
 type sdServer struct {
 	t         *testing.T
 	hold      chan struct{}
-	started   chan struct{}
-	cancelled chan struct{}
-	active    atomic.Int32
+	stubborn  bool
+	started   chan struct{} // a job was accepted
+	cancelled chan struct{} // a cancel arrived
 	maxActive atomic.Int32
+	// Overrides; returning false falls through to the default behaviour.
+	onSubmit func(w http.ResponseWriter, r *http.Request) bool
+	onPoll   func(w http.ResponseWriter, poll int) bool
 
 	mu     sync.Mutex
-	fields map[string]string
-	files  [][]byte
+	req    map[string]any
+	images struct {
+		Refs [][]byte `json:"ref_images"`
+		Init []byte   `json:"init_image"`
+		Mask []byte   `json:"mask_image"`
+	}
+	jobs map[string]*sdJob
+}
+
+type sdJob struct {
+	n, polls        int
+	format          string
+	cancelled, over bool
 }
 
 func newSD(t *testing.T) *sdServer {
-	return &sdServer{t: t, started: make(chan struct{}, 32), cancelled: make(chan struct{}, 32)}
+	return &sdServer{t: t, started: make(chan struct{}, 64), cancelled: make(chan struct{}, 4096), jobs: map[string]*sdJob{}}
 }
+
+// secretInfo is what sd-server puts in generation_info; no client may see it.
+const secretInfo = "a cat, /models/secret.gguf"
+
+func completed(format string, images ...string) string {
+	var list []string
+	for i, b64 := range images {
+		list = append(list, fmt.Sprintf(`{"index":%d,"b64_json":"%s","generation_info":"%s"}`, i, b64, secretInfo))
+	}
+	return fmt.Sprintf(`{"id":"job_1","status":"completed","progress":{},"preview":null,"result":{"output_format":"%s","images":[%s]},"error":null}`,
+		format, strings.Join(list, ","))
+}
+
+func image64(i int) string { return base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "image %d", i)) }
 
 func (s *sdServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("Authorization") != "Bearer "+testKey {
@@ -64,55 +94,121 @@ func (s *sdServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Host != "localhost" {
 		s.t.Errorf("sd-server rejects Host %q", r.Host)
 	}
-	if r.Method == "GET" {
+	switch path := r.URL.Path; {
+	case path == "/v1/models":
 		io.WriteString(w, `{"data":[]}`)
+	case path == "/sdcpp/v1/img_gen" && r.Method == "POST":
+		s.submit(w, r)
+	case strings.HasPrefix(path, "/sdcpp/v1/jobs/"):
+		s.job(w, r, strings.TrimPrefix(path, "/sdcpp/v1/jobs/"))
+	default:
+		s.t.Errorf("unexpected upstream call %s %s", r.Method, path)
+		w.WriteHeader(404)
+	}
+}
+
+func (s *sdServer) submit(w http.ResponseWriter, r *http.Request) {
+	if s.onSubmit != nil && s.onSubmit(w, r) {
 		return
 	}
-	fields, files := map[string]string{}, [][]byte{}
-	if mr, err := r.MultipartReader(); err == nil {
-		for {
-			p, err := mr.NextPart()
-			if err != nil {
-				break
-			}
-			b, _ := io.ReadAll(p)
-			if p.FileName() != "" {
-				files = append(files, b)
-			} else {
-				fields[p.FormName()] = string(b)
-			}
-		}
-	} else {
-		var m map[string]any
-		json.NewDecoder(r.Body).Decode(&m)
-		for k, v := range m {
-			fields[k] = fmt.Sprint(v)
-		}
+	if ct := r.Header.Get("Content-Type"); ct != "application/json" {
+		s.t.Errorf("content type %q", ct)
 	}
+	body, _ := io.ReadAll(r.Body)
 	s.mu.Lock()
-	s.fields, s.files = fields, files
-	s.mu.Unlock()
-	n := s.active.Add(1)
-	defer s.active.Add(-1)
-	if n > s.maxActive.Load() {
-		s.maxActive.Store(n)
+	s.req, s.images.Refs, s.images.Init, s.images.Mask = nil, nil, nil, nil
+	d := json.NewDecoder(bytes.NewReader(body))
+	d.UseNumber()
+	if err := d.Decode(&s.req); err != nil {
+		s.t.Error(err)
 	}
+	if err := json.Unmarshal(body, &s.images); err != nil {
+		s.t.Error(err)
+	}
+	n, _ := s.req["batch_count"].(json.Number).Int64()
+	id := fmt.Sprintf("job_%d", len(s.jobs)+1)
+	s.jobs[id] = &sdJob{n: int(n), format: fmt.Sprint(s.req["output_format"])}
+	active := int32(0)
+	for _, j := range s.jobs {
+		if !j.over {
+			active++
+		}
+	}
+	if active > s.maxActive.Load() {
+		s.maxActive.Store(active)
+	}
+	s.mu.Unlock()
+	w.WriteHeader(202)
+	fmt.Fprintf(w, `{"id":"%s","status":"queued"}`, id)
 	s.started <- struct{}{}
+}
+
+func (s *sdServer) job(w http.ResponseWriter, r *http.Request, id string) {
+	id, cancel := strings.CutSuffix(id, "/cancel")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j := s.jobs[id]
+	if j == nil {
+		w.WriteHeader(404)
+		return
+	}
+	held := false
 	if s.hold != nil {
 		select {
 		case <-s.hold:
-		case <-r.Context().Done():
-			s.cancelled <- struct{}{}
-			return
+		default:
+			held = true
 		}
 	}
-	io.WriteString(w, `{"data":[]}`)
+	if cancel {
+		if r.Method != "POST" {
+			s.t.Errorf("cancel by %s", r.Method)
+		}
+		j.cancelled = true
+		select {
+		case s.cancelled <- struct{}{}:
+		default:
+		}
+		return
+	}
+	j.polls++
+	if s.onPoll != nil && !j.cancelled && s.onPoll(w, j.polls) {
+		return
+	}
+	switch {
+	case held && (!j.cancelled || s.stubborn):
+		fmt.Fprintf(w, `{"id":"%s","status":"generating","progress":{},"preview":null}`, id)
+	case j.cancelled:
+		j.over = true
+		fmt.Fprintf(w, `{"id":"%s","status":"cancelled"}`, id)
+	default:
+		j.over = true
+		var images []string
+		for i := range j.n {
+			images = append(images, image64(i))
+		}
+		io.WriteString(w, completed(j.format, images...))
+	}
 }
 
+// last returns the fields of the latest submission and its reference images.
 func (s *sdServer) last() (map[string]string, [][]byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.fields, s.files
+	fields := map[string]string{}
+	for k, v := range s.req {
+		if k != "ref_images" && k != "init_image" && k != "mask_image" {
+			fields[k] = fmt.Sprint(v)
+		}
+	}
+	fields["size"] = fields["width"] + "x" + fields["height"]
+	return fields, s.images.Refs
+}
+
+func (s *sdServer) inpaint() (init, mask []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.images.Init, s.images.Mask
 }
 
 type env struct {
@@ -126,6 +222,7 @@ func start(t *testing.T, up http.Handler, tune ...func(*gateway, *http.Server)) 
 	u := httptest.NewServer(up)
 	g := newGateway(testKey, u.URL, 1048576, 1, 20*time.Second)
 	s := httptest.NewUnstartedServer(g)
+	g.poll, g.cleanup = 2*time.Millisecond, 2*time.Second
 	s.Config = g.server()
 	for _, f := range tune {
 		f(g, s.Config)
@@ -134,6 +231,14 @@ func start(t *testing.T, up http.Handler, tune ...func(*gateway, *http.Server)) 
 	t.Cleanup(func() {
 		s.CloseClientConnections()
 		s.Close()
+		// No job goroutine may outlive its request by more than the cleanup.
+		idle := make(chan struct{})
+		go func() { g.jobs.Wait(); close(idle) }()
+		select {
+		case <-idle:
+		case <-time.After(5 * time.Second):
+			t.Error("job goroutine leaked")
+		}
 		u.CloseClientConnections()
 		u.Close()
 	})
@@ -276,8 +381,9 @@ func TestGateway(t *testing.T) {
 		{"GET", "/v1/models?x=1", "", testKey, 400},
 		{"DELETE", "/v1/models", "", testKey, 405},
 		{"POST", "/sdcpp/v1/img_gen", "{}", testKey, 404},
+		{"GET", "/sdcpp/v1/jobs/job_1", "", testKey, 404},
 		{"POST", "/v1/images/generations", cat, testKey, 200},
-		{"POST", "/v1/images/generations", `{"prompt":"a cat","n":2}`, testKey, 400},
+		{"POST", "/v1/images/generations", `{"prompt":"a cat","n":11}`, testKey, 400},
 		{"POST", "/v1/images/generations", `{"prompt":"a cat","size":"2048x2048"}`, testKey, 400},
 		{"POST", "/v1/images/generations", `{"prompt":"<sd_cpp_extra_args>"}`, testKey, 400},
 		{"POST", "/v1/images/generations", `{"prompt":"a cat","foo":true}`, testKey, 400},
@@ -286,7 +392,9 @@ func TestGateway(t *testing.T) {
 		expect(t, c.method+" "+c.path+" "+c.body, r, c.want)
 	}
 	f, _ := sd.last()
-	if f["n"] != "1" || f["size"] != "1024x1024" || f["output_format"] != "png" || f["prompt"] != "a cat" {
+	want := map[string]string{"prompt": "a cat", "batch_count": "1", "size": "1024x1024", "width": "1024", "height": "1024",
+		"output_format": "png", "output_compression": "100", "embed_image_metadata": "false"}
+	if !maps.Equal(f, want) { // anything else would override the server's defaults
 		t.Errorf("wrong defaults: %v", f)
 	}
 	expect(t, "edit", e.edit(nil, blank(256, 256)), 200)
@@ -313,33 +421,45 @@ func TestAuth(t *testing.T) {
 func TestFields(t *testing.T) {
 	sd := newSD(t)
 	e := start(t, sd)
-	for _, extra := range []string{`"quality":"auto"`, `"style":"vivid"`, `"user":"u1"`, `"background":null`, `"moderation":{"a":1}`,
-		`"stream":false`, `"n":1`, `"size":"auto"`, `"response_format":"b64_json"`, `"model":"flux3-klein"`} {
+	for _, extra := range []string{`"quality":"auto"`, `"style":"vivid"`, `"user":"u1"`, `"background":null`, `"moderation":{"a":[1,{"b":"}"}]}`,
+		`"stream":false`, `"n":1`, `"n":null`, `"size":"auto"`, `"size":null`, `"response_format":"b64_json"`, `"model":"flux3-klein"`,
+		`"model":"sd-cpp-local"`, `"safety_identifier":"x"`, `"input_fidelity":"high"`, `"partial_images":0`, `"seed":null`,
+		`"output_compression":100`, `"background":"auto"`, `"background":"opaque"`, `"model":""`, `"quality":""`} {
 		expect(t, extra, e.gen(`{"prompt":"a",`+extra+`}`), 200)
 	}
 	for extra, named := range map[string]string{
-		`"output_compression":90`: "output_compression", `"Prompt":"b"`: "Prompt", `"stream":true`: "stream",
-		`"n":0`: "n must", `"n":"1"`: "n must", `"size":"+512x+512"`: "size", `"size":"-512x512"`: "size",
+		`"output_compression":90`: "output_compression", `"Prompt":"b"`: "Prompt", `"stream":"true"`: "stream",
+		`"n":0`: "n", `"n":"1"`: "n", `"n":1.5`: "n", `"n":""`: "n", `"size":"+512x+512"`: "size", `"size":"-512x512"`: "size",
 		`"size":"512X512"`: "size", `"size":"99999999999999999999x16"`: "size", `"prompt":7`: "prompt",
+		`"quality":"ultra"`: "quality", `"background":"transparent"`: "background", `"background":"red"`: "background",
+		`"response_format":"url"`: "response_format", `"output_format":"gif"`: "output_format",
+		`"partial_images":1`: "partial_images", `"stream":true,"partial_images":4`: "partial_images",
+		`"output_format":"jpeg","output_compression":101`: "output_compression", `"output_format":"jpeg","output_compression":"9"`: "output_compression",
+		`"images":[]`: "images", `"mask":null`: "mask",
 	} {
 		r := e.gen(`{"prompt":"a",` + extra + `}`)
 		expect(t, extra, r, 400)
-		if !strings.Contains(r.body, named) {
-			t.Errorf("%s: error does not name the field: %s", extra, r.body)
+		if got := apiErr(t, r); got["param"] != named {
+			t.Errorf("%s: param %v, want %s: %s", extra, got["param"], named, r.body)
 		}
 	}
-	for _, body := range []string{`{"prompt":"a"}{}`, `{"prompt":"a"}x`, `[]`, `null`, ``, "{\"prompt\":\"a\xff\"}"} {
+	for _, body := range []string{`{"prompt":"a"}{}`, `{"prompt":"a"}x`, `[]`, `null`, `"a"`, ``, `  `, "{\"prompt\":\"a\xff\"}"} {
 		expect(t, body, e.gen(body), 400)
+	}
+	expect(t, "escaped key and last duplicate wins", e.gen(`{"n":99,"\u006e":2,"prompt":"a"}`), 200)
+	if f, _ := sd.last(); f["batch_count"] != "2" {
+		t.Errorf("batch_count %q", f["batch_count"])
 	}
 	expect(t, "canonical size", e.gen(`{"prompt":"a","size":"0512x0512"}`), 200)
 	if f, _ := sd.last(); f["size"] != "512x512" {
 		t.Errorf("size forwarded as %q", f["size"])
 	}
-	for _, field := range []string{"quality", "style", "user", "background", "moderation", "seed"} {
-		expect(t, "edit "+field, e.edit([]string{field, "1"}, blank(256, 256)), 200)
+	for _, field := range []string{"quality", "style", "user", "background", "moderation", "seed", "n", "size", "model",
+		"output_format", "output_compression", "response_format", "stream", "partial_images", "input_fidelity", "safety_identifier", "mask"} {
+		expect(t, "edit empty "+field, e.edit([]string{field, ""}, blank(256, 256)), 200)
 	}
 	expect(t, "edit stream=false", e.edit([]string{"stream", "false"}, blank(256, 256)), 200)
-	for _, f := range [][]string{{"mask", "a"}, {"stream", "true"}, {"n", "0"}, {"prompt", "again"}, {"input_fidelity", "high"}} {
+	for _, f := range [][]string{{"foo", "a"}, {"images", "a"}, {"n", "0"}, {"prompt", "again"}, {"quality", "x"}, {"partial_images", "1"}} {
 		r := e.edit(f, blank(256, 256))
 		expect(t, "edit "+f[0], r, 400)
 		if !strings.Contains(r.body, f[0]) {
@@ -348,20 +468,21 @@ func TestFields(t *testing.T) {
 	}
 	b, ct := form([]string{"prompt", "cat \xff\xfe"}, blank(256, 256))
 	expect(t, "edit invalid utf-8", e.do("POST", "/v1/images/edits", ct, b), 400)
+	expect(t, "edit as text", e.do("POST", "/v1/images/edits", "text/plain", b), 400)
+	expect(t, "generation as multipart", e.do("POST", "/v1/images/generations", ct, b), 400)
 }
 
 func TestSeedAndPromptMarkup(t *testing.T) {
 	sd := newSD(t)
 	e := start(t, sd)
 	for _, seed := range []string{"0", "42", "9007199254740991"} {
-		want := `a <cat><sd_cpp_extra_args>{"seed":` + seed + `}</sd_cpp_extra_args>`
 		expect(t, "gen seed", e.gen(`{"prompt":"a <cat>","seed":`+seed+`}`), 200)
-		if f, _ := sd.last(); f["prompt"] != want {
-			t.Errorf("gen prompt %q", f["prompt"])
+		if f, _ := sd.last(); f["prompt"] != "a <cat>" || f["seed"] != seed {
+			t.Errorf("gen prompt %q seed %q", f["prompt"], f["seed"])
 		}
 		expect(t, "edit seed", e.edit([]string{"seed", seed}, blank(256, 256)), 200)
-		if f, _ := sd.last(); f["prompt"] != `x<sd_cpp_extra_args>{"seed":`+seed+`}</sd_cpp_extra_args>` {
-			t.Errorf("edit prompt %q", f["prompt"])
+		if f, _ := sd.last(); f["prompt"] != "x" || f["seed"] != seed {
+			t.Errorf("edit prompt %q seed %q", f["prompt"], f["seed"])
 		}
 	}
 	for _, seed := range []string{"9007199254740992", "-1", "1.5", "1e3", `"1"`, "true", "[1]"} {
@@ -613,18 +734,14 @@ func TestStalledBodiesDoNotHoldTheSlot(t *testing.T) {
 }
 
 func TestSlowReaderDoesNotHoldTheSlot(t *testing.T) {
-	big := []byte(`{"data":"` + strings.Repeat("A", 8<<20) + `"}`)
-	e := start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		io.Copy(io.Discard, r.Body)
-		w.Write(big)
-	}))
-	c, err := net.Dial("tcp", e.addr)
-	if err != nil {
-		t.Fatal(err)
+	sd := newSD(t)
+	sd.onPoll = func(w http.ResponseWriter, _ int) bool {
+		io.WriteString(w, completed("png", strings.Repeat("A", 8<<20)))
+		return true
 	}
-	defer c.Close()
+	e := start(t, sd)
+	c := send(t, e.addr, cat)
 	c.(*net.TCPConn).SetReadBuffer(4096)
-	fmt.Fprintf(c, "POST /v1/images/generations HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", testKey, len(cat), cat)
 	// Read the start of the response, then nothing more.
 	c.SetReadDeadline(time.Now().Add(5 * time.Second))
 	if _, err := io.ReadFull(c, make([]byte, 12)); err != nil {
@@ -633,22 +750,43 @@ func TestSlowReaderDoesNotHoldTheSlot(t *testing.T) {
 	expect(t, "while first client does not read", e.gen(cat), 200)
 }
 
-func TestDisconnectKeepsTheSlot(t *testing.T) {
+// send writes a whole generation request on a raw connection.
+func send(t *testing.T, addr, body string) net.Conn {
+	t.Helper()
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	fmt.Fprintf(c, "POST /v1/images/generations HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", testKey, len(body), body)
+	return c
+}
+
+func wait(t *testing.T, what string, c <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-c:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+func TestDisconnectCancelsTheJob(t *testing.T) {
 	sd := newSD(t)
-	sd.hold = make(chan struct{})
+	sd.hold, sd.stubborn = make(chan struct{}), true
 	e := start(t, sd)
-	var logs syncBuffer
-	log.SetOutput(&logs)
-	defer log.SetOutput(io.Discard)
+	logs := capture(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	b, ct := form([]string{"prompt", "x"}, blank(256, 256))
 	req, _ := http.NewRequestWithContext(ctx, "POST", e.url+"/v1/images/edits", bytes.NewReader(b))
 	req.Header.Set("Authorization", "Bearer "+testKey)
 	req.Header.Set("Content-Type", ct)
 	go http.DefaultClient.Do(req)
-	<-sd.started
+	wait(t, "job", sd.started)
 	cancel()
 	eventually(t, "handler to notice the disconnect", func() bool { return strings.Contains(logs.String(), "status=499") })
+	wait(t, "cancel", sd.cancelled)
+	// The job has not ended yet, so the GPU is still taken.
 	for range 3 {
 		expect(t, "while the abandoned job runs", e.gen(cat), 429)
 	}
@@ -661,27 +799,57 @@ func TestDisconnectKeepsTheSlot(t *testing.T) {
 	}
 }
 
-func TestJobTimeout(t *testing.T) {
+// The client leaves before sd-server has answered the submission: the job must
+// still be learnt of, and cancelled.
+func TestDisconnectDuringSubmission(t *testing.T) {
 	sd := newSD(t)
 	sd.hold = make(chan struct{})
-	e := start(t, sd, timeout(300*time.Millisecond))
-	begin := time.Now()
-	r := e.gen(cat)
-	expect(t, "timeout", r, 504)
-	if d := time.Since(begin); d > 550*time.Millisecond || !strings.Contains(r.body, "server_error") {
-		t.Errorf("504 after %v: %s", d, r.body)
+	arrived, answer := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	sd.onSubmit = func(http.ResponseWriter, *http.Request) bool {
+		once.Do(func() { close(arrived); <-answer })
+		return false
 	}
-	expect(t, "job still running", e.gen(cat), 429)
-	// Upstream never answers: the hard bound cancels it at twice the timeout.
-	select {
-	case <-sd.cancelled:
-		if d := time.Since(begin); d < 550*time.Millisecond {
-			t.Errorf("cancelled after only %v", d)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("upstream call never cancelled")
-	}
+	e := start(t, sd)
+	logs := capture(t)
+	c := send(t, e.addr, cat)
+	wait(t, "submission", arrived)
+	c.Close()
+	eventually(t, "handler to notice the disconnect", func() bool { return strings.Contains(logs.String(), "status=499") })
+	expect(t, "while the submission is pending", e.gen(cat), 429)
+	close(answer)
+	wait(t, "cancel", sd.cancelled)
 	eventually(t, "slot to free", func() bool { return len(e.g.slot) == 0 })
+}
+
+func TestJobTimeout(t *testing.T) {
+	for n, want := range map[int]time.Duration{1: 300 * time.Millisecond, 3: 900 * time.Millisecond} {
+		sd := newSD(t)
+		sd.hold = make(chan struct{})
+		e := start(t, sd, timeout(300*time.Millisecond))
+		begin := time.Now()
+		r := e.gen(fmt.Sprintf(`{"prompt":"a","n":%d}`, n))
+		expect(t, "timeout", r, 504)
+		if d := time.Since(begin); d < want || d > want+250*time.Millisecond || !strings.Contains(r.body, "server_error") {
+			t.Errorf("n=%d: 504 after %v: %s", n, d, r.body)
+		}
+		wait(t, "cancel", sd.cancelled)
+		eventually(t, "slot to free", func() bool { return len(e.g.slot) == 0 })
+	}
+}
+
+// A job that will not end holds the slot only for the cleanup bound.
+func TestJobThatIgnoresCancel(t *testing.T) {
+	sd := newSD(t)
+	sd.hold, sd.stubborn = make(chan struct{}), true
+	e := start(t, sd, timeout(100*time.Millisecond), func(g *gateway, _ *http.Server) { g.cleanup = 400 * time.Millisecond })
+	begin := time.Now()
+	expect(t, "timeout", e.gen(cat), 504)
+	expect(t, "job still running", e.gen(cat), 429)
+	eventually(t, "slot to free", func() bool { return len(e.g.slot) == 0 })
+	if d := time.Since(begin); d < 450*time.Millisecond {
+		t.Errorf("slot freed after only %v", d)
+	}
 }
 
 // ---------- upstream failures ----------
@@ -703,18 +871,42 @@ func (s *syncBuffer) String() string {
 	return s.b.String()
 }
 
+func capture(t *testing.T) *syncBuffer {
+	logs := &syncBuffer{}
+	log.SetOutput(logs)
+	t.Cleanup(func() { log.SetOutput(io.Discard) })
+	return logs
+}
+
+// apiErr checks the error shape and returns it.
+func apiErr(t *testing.T, r reply) map[string]any {
+	t.Helper()
+	var body struct{ Error map[string]any }
+	if err := json.Unmarshal([]byte(r.body), &body); err != nil || len(body.Error) != 4 {
+		t.Errorf("not an OpenAI error: %.200s", r.body)
+		return nil
+	}
+	for _, k := range []string{"message", "type", "param", "code"} {
+		if _, ok := body.Error[k]; !ok {
+			t.Errorf("error lacks %s: %s", k, r.body)
+		}
+	}
+	return body.Error
+}
+
 func TestUpstreamErrorsAreNotPassedOn(t *testing.T) {
 	var status atomic.Int32
-	e := start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	sd := newSD(t)
+	sd.onSubmit = func(w http.ResponseWriter, r *http.Request) bool {
 		body, _ := io.ReadAll(r.Body)
 		w.Header().Set("Location", "http://inference:8368/x")
 		w.WriteHeader(int(status.Load()))
 		fmt.Fprintf(w, "<html>CUDA out of memory at /models/x.gguf %s", body)
-	}))
-	var logs syncBuffer
-	log.SetOutput(&logs)
-	defer log.SetOutput(io.Discard)
-	for up, want := range map[int]int{500: 502, 503: 502, 400: 502, 401: 502, 403: 502, 302: 502, 429: 429, 200: 502} {
+		return true
+	}
+	e := start(t, sd)
+	logs := capture(t)
+	for up, want := range map[int]int{500: 502, 503: 502, 400: 502, 401: 502, 403: 502, 302: 502, 429: 429, 200: 502, 202: 502} {
 		status.Store(int32(up))
 		r := e.gen(`{"prompt":"my secret prompt"}`)
 		expect(t, fmt.Sprint("upstream ", up), r, want)
@@ -725,12 +917,98 @@ func TestUpstreamErrorsAreNotPassedOn(t *testing.T) {
 		if !strings.Contains(r.body, kind) || strings.Contains(r.body, "CUDA") || strings.Contains(r.body, "gguf") || r.hdr.Get("Location") != "" {
 			t.Errorf("upstream %d leaked or wrong type: %s", up, r.body)
 		}
-		if want == 429 && r.hdr.Get("Retry-After") == "" {
-			t.Error("429 without Retry-After")
+		if want == 429 && (r.hdr.Get("Retry-After") == "" || apiErr(t, r)["code"] != "rate_limit_exceeded") {
+			t.Error("429 without Retry-After or code")
+		}
+		if len(e.g.slot) != 0 {
+			t.Fatal("slot not freed")
 		}
 	}
 	if out := logs.String(); !strings.Contains(out, "CUDA out of memory") || strings.Contains(out, "secret prompt") || strings.Contains(out, testKey) {
 		t.Errorf("log: %s", out)
+	}
+}
+
+func TestSubmissionWithBadJobID(t *testing.T) {
+	for _, id := range []string{`"../../x"`, `"a/b"`, `"a?b"`, `""`, `7`, `null`} {
+		sd := newSD(t)
+		sd.onSubmit = func(w http.ResponseWriter, r *http.Request) bool {
+			w.WriteHeader(202)
+			fmt.Fprintf(w, `{"id":%s,"status":"queued"}`, id)
+			return true
+		}
+		e := start(t, sd)
+		expect(t, id, e.gen(cat), 502)
+	}
+}
+
+func TestFailedJob(t *testing.T) {
+	for _, state := range []string{"failed", "cancelled"} {
+		sd := newSD(t)
+		sd.onPoll = func(w http.ResponseWriter, _ int) bool {
+			fmt.Fprintf(w, `{"status":"%s","error":{"code":"x","message":"CUDA OOM /models/x.gguf for %s"}}`, state, sd.req["prompt"])
+			return true
+		}
+		e := start(t, sd)
+		logs := capture(t)
+		r := e.gen(`{"prompt":"my secret prompt"}`)
+		expect(t, state, r, 502)
+		if got := apiErr(t, r); !strings.Contains(fmt.Sprint(got["message"]), "out of memory") || got["type"] != "server_error" ||
+			got["code"] != nil || strings.Contains(r.body, "gguf") || strings.Contains(r.body, "secret") {
+			t.Errorf("reply: %s", r.body)
+		}
+		if out := logs.String(); !strings.Contains(out, "CUDA OOM") || strings.Contains(out, "secret prompt") {
+			t.Errorf("log: %s", out)
+		}
+		if len(e.g.slot) != 0 {
+			t.Error("slot not freed")
+		}
+	}
+}
+
+// drop closes the connection, leaving raw behind.
+func drop(w http.ResponseWriter, raw string) {
+	c, _, _ := w.(http.Hijacker).Hijack()
+	io.WriteString(c, raw)
+	c.Close()
+}
+
+func TestPollingFailures(t *testing.T) {
+	for _, c := range []struct{ broken, want int }{{2, 200}, {3, 502}} {
+		for name, breaks := range map[string]func(http.ResponseWriter){
+			"dropped":   func(w http.ResponseWriter) { drop(w, "HTTP/1.1 200") }, // (with no bytes at all, Go retries a GET itself)
+			"status":    func(w http.ResponseWriter) { w.WriteHeader(500) },
+			"not json":  func(w http.ResponseWriter) { io.WriteString(w, `{"status":"comple`) },
+			"no status": func(w http.ResponseWriter) { io.WriteString(w, `{}`) },
+		} {
+			sd := newSD(t)
+			sd.onPoll = func(w http.ResponseWriter, poll int) bool {
+				if poll > c.broken {
+					return false
+				}
+				breaks(w)
+				return true
+			}
+			e := start(t, sd)
+			expect(t, fmt.Sprintf("%d %s", c.broken, name), e.gen(cat), c.want)
+			if c.want == 502 {
+				wait(t, "cancel of the job given up on", sd.cancelled)
+			}
+			eventually(t, "slot to free", func() bool { return len(e.g.slot) == 0 })
+		}
+	}
+}
+
+func TestServerRestart(t *testing.T) {
+	for _, status := range []int{404, 410} {
+		sd := newSD(t)
+		sd.onPoll = func(w http.ResponseWriter, _ int) bool { w.WriteHeader(status); return true }
+		e := start(t, sd)
+		r := e.gen(cat)
+		expect(t, "unknown job", r, 502)
+		if !strings.Contains(r.body, "try again") || len(e.g.slot) != 0 || len(sd.cancelled) != 0 {
+			t.Errorf("%d: %s (slot %d)", status, r.body, len(e.g.slot))
+		}
 	}
 }
 
@@ -740,24 +1018,80 @@ func TestBrokenUpstreamResponses(t *testing.T) {
 		"nothing":         "",
 		"garbage":         "garbage\r\n\r\n",
 		"short length":    "HTTP/1.1 200 OK\r\nContent-Length: 5000000\r\n\r\n" + part,
-		"dropped chunk":   "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nfffff\r\n" + part,
+		"dropped chunk":   "HTTP/1.1 202 Accepted\r\nTransfer-Encoding: chunked\r\n\r\nfffff\r\n" + part,
 		"close-delimited": "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + part,
 	} {
-		e := start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			io.Copy(io.Discard, r.Body)
-			c, _, _ := w.(http.Hijacker).Hijack()
-			io.WriteString(c, raw)
-			c.Close()
-		}))
-		r := e.gen(cat)
+		for _, stage := range []string{"submit", "poll"} {
+			sd := newSD(t)
+			if stage == "submit" {
+				sd.onSubmit = func(w http.ResponseWriter, r *http.Request) bool {
+					io.Copy(io.Discard, r.Body)
+					drop(w, raw)
+					return true
+				}
+			} else {
+				sd.onPoll = func(w http.ResponseWriter, _ int) bool { drop(w, raw); return true }
+			}
+			e := start(t, sd)
+			r := e.gen(cat)
+			expect(t, stage+" "+name, r, 502)
+			apiErr(t, r)
+		}
+	}
+}
+
+func TestUnusableResults(t *testing.T) {
+	for name, body := range map[string]string{
+		"too few":     completed("png", "QUJD"),
+		"too many":    completed("png", "QUJD", "QUJD", "QUJD"),
+		"empty":       completed("png", "QUJD", ""),
+		"not base64":  completed("png", "QUJD", "/models/x.gguf, a cat"),
+		"no result":   `{"status":"completed"}`,
+		"wrong types": `{"status":"completed","result":{"images":"x"}}`,
+	} {
+		sd := newSD(t)
+		sd.onPoll = func(w http.ResponseWriter, _ int) bool { io.WriteString(w, body); return true }
+		e := start(t, sd)
+		r := e.gen(`{"prompt":"a","n":2}`)
 		expect(t, name, r, 502)
-		if !json.Valid([]byte(r.body)) {
-			t.Errorf("%s: %.100s", name, r.body)
+		if strings.Contains(r.body, "gguf") || len(e.g.slot) != 0 {
+			t.Errorf("%s: %s", name, r.body)
 		}
 	}
 }
 
 // ---------- process behaviour ----------
+
+// A client that left just before shutdown still gets its job cancelled.
+func TestShutdownWaitsForCancel(t *testing.T) {
+	sd := newSD(t)
+	sd.hold, sd.stubborn = make(chan struct{}), true
+	up := httptest.NewServer(sd)
+	defer up.Close()
+	g := newGateway(testKey, up.URL, 1<<20, 1, 20*time.Second)
+	g.poll = time.Millisecond
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() { served <- serve(ctx, g.server(), ln, 5*time.Second) }()
+	c := send(t, ln.Addr().String(), cat)
+	wait(t, "job", sd.started)
+	c.Close()
+	wait(t, "cancel", sd.cancelled)
+	stop()
+	select {
+	case <-served:
+		t.Fatal("exited while the job was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(sd.hold)
+	if err := <-served; err != nil {
+		t.Errorf("serve: %v", err)
+	}
+}
 
 func TestRequestLog(t *testing.T) {
 	var logs syncBuffer
@@ -766,7 +1100,7 @@ func TestRequestLog(t *testing.T) {
 	g := newGateway(testKey, "", 1<<20, 1, time.Second)
 	up := httptest.NewServer(newSD(t))
 	defer up.Close()
-	g.upstream = up.URL
+	g.upstream, g.poll = up.URL, time.Millisecond
 	var ids []string
 	for _, c := range [][3]string{
 		{"POST", "/v1/images/generations", `{"prompt":"my secret prompt"}`},
@@ -786,7 +1120,7 @@ func TestRequestLog(t *testing.T) {
 	if strings.Count(out, "\n") != 3 || strings.Contains(out, "secret") || strings.Contains(out, testKey) {
 		t.Errorf("log:\n%s", out)
 	}
-	for _, want := range []string{ids[0], `method="POST" path="/v1/images/generations" status=200`, "bytes=11", ids[1], "status=400", "status=404"} {
+	for _, want := range []string{ids[0], `method="POST" path="/v1/images/generations" status=200`, "bytes=", ids[1], "status=400", "status=404"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("log lacks %q:\n%s", want, out)
 		}
@@ -799,6 +1133,7 @@ func TestGracefulShutdown(t *testing.T) {
 	up := httptest.NewServer(sd)
 	defer up.Close()
 	g := newGateway(testKey, up.URL, 1<<20, 1, 20*time.Second)
+	g.poll = time.Millisecond
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

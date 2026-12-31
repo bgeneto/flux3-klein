@@ -13,6 +13,7 @@ services:
     environment:
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
       NVIDIA_VISIBLE_DEVICES: "${GPU_ID:-0}"
+      GPU_ID: "${GPU_ID:-0}"
       HOME: /tmp
       CUDA_CACHE_PATH: /tmp/cuda-cache
       VRAM_MODE: "${VRAM_MODE:-gpu}"
@@ -67,6 +68,7 @@ services:
       MAX_REFS: "${MAX_REFS:-2}"
       DEFAULT_SIZE: "${DEFAULT_SIZE:-1024x1024}"
       JOB_TIMEOUT: "${JOB_TIMEOUT:-300}"
+      GOMEMLIMIT: 600MiB
     volumes:
       - ./secrets/api_key:/run/secrets/api_key:ro
     ports:
@@ -80,7 +82,7 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     restart: unless-stopped
-    mem_limit: 512m
+    mem_limit: 768m
     stop_grace_period: 45s
     cpus: 1
     pids_limit: 64
